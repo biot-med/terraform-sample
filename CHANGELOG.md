@@ -6,6 +6,9 @@
 - [SOFT-9953] `create_env.py` accepts only letters, digits, `-` and `_` in the environment name
 - [SOFT-9953] `generate_biot_templates_tfvars.py` always writes `biot_templates.auto.tfvars` in the current environment folder; the file path argument is removed
 
+### Fixed
+- [SOFT-9953] Generated templates no longer set `allowed_extensions` on built-in attributes, which the provider treats as read-only
+
 ## [1.3.0] - 2026-11-24
 
 ### Added

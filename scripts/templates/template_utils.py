@@ -36,6 +36,9 @@ JSON_ENCODE_KEYS = ["value_json", "default_value"]
 # Set by the provider, not configurable - skipped when rendering nested attributes
 READ_ONLY_KEYS = ["id", "public_access"]
 
+# Set by the provider on built-in attributes only - skipped inside their validation
+BUILTIN_READ_ONLY_VALIDATION_KEYS = ["allowed_extensions"]
+
 class RawHCL: #Used for when formating values using terraform functions like 'lookup' to not have unwanted ""
     def __init__(self, expr):
         self.expr = expr
@@ -120,6 +123,19 @@ def process_valid_templates_recursively(data):
     else:
         return data
 
+def remove_builtin_read_only_validation(attributes):
+    builtin_attributes = attributes.get("builtin_attributes")
+    if not builtin_attributes:
+        return attributes
+    cleaned_builtin_attributes = [
+        {**attribute, "validation": {
+            key: value for key, value in attribute["validation"].items()
+            if key not in BUILTIN_READ_ONLY_VALIDATION_KEYS
+        }} if isinstance(attribute.get("validation"), dict) else attribute
+        for attribute in builtin_attributes
+    ]
+    return {**attributes, "builtin_attributes": cleaned_builtin_attributes}
+
 def generate_resource_block(resource, level=0):
     resource_type = resource["type"]
     resource_name = resource["name"]
@@ -128,6 +144,7 @@ def generate_resource_block(resource, level=0):
 
     # Process attributes recursively to convert valid_templates_to_reference at all nesting levels
     attributes = process_valid_templates_recursively(attributes)
+    attributes = remove_builtin_read_only_validation(attributes)
 
     indent = INDENT * level
     lines = [f'{indent}resource "{resource_type}" "{resource_name}" {{']
