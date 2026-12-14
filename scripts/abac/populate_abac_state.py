@@ -34,7 +34,9 @@ def main():
             else:
                 to_create.append(f"{abac_type} [{object_id}]")
 
-    error = import_to_state(to_import)
+    # A new env's objects can differ from the module, e.g. rules changed on dev since - they are imported anyway,
+    # and the next `terraform apply` updates them
+    error = import_to_state(to_import, import_changed_separately=True)
     imported = 0 if error else len(to_import)
 
     print(f"\nImported {imported} existing object(s).")

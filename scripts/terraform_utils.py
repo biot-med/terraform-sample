@@ -303,41 +303,78 @@ def read_state_resources(resource_types):
             yield resource["type"], f"{prefix}{resource['type']}.{resource['name']}", instance.get("attributes", {})
 
 
-def import_to_state(imports, imports_file, plan_file, owner):
+def _plan_imports(imports, imports_file, plan_file, owner):
+    """
+    Writes an import block for each of imports and plans them, targeting only these resources.
+    Returns (error, changes), where changes is {address: (importing, actions)} for every resource in the plan.
+    """
+    blocks = [f"import {{\n  to = {address}\n  id = {hcl_string(import_id)}\n}}\n" for address, import_id in imports]
+    with open(imports_file, "w") as f:
+        f.write(f"# Temporary file written by {owner} - safe to delete.\n\n" + "\n".join(blocks))
+
+    result = subprocess.run(
+        ["terraform", "plan", "-input=false", "-no-color", "-refresh=false", f"-out={plan_file}",
+         *[f"-target={address}" for address, _ in imports]],
+        capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        return (result.stderr or result.stdout).strip(), None
+
+    result = subprocess.run(["terraform", "show", "-json", plan_file], capture_output=True, text=True)
+    if result.returncode != 0:
+        return (result.stderr or result.stdout).strip(), None
+
+    changes = {
+        change["address"]: ("importing" in change["change"], change["change"]["actions"])
+        for change in json.loads(result.stdout).get("resource_changes", [])
+    }
+    return None, changes
+
+
+def import_to_state(imports, imports_file, plan_file, owner, import_changed_separately=False):
     """
     Imports resources into the env's state in a single Terraform run: writes an import block for each one, plans,
     and applies the saved plan only if it contains nothing but these imports - so other pending changes in the env
     are never applied by accident. imports is a list of (terraform_address, import_id).
+    The plan targets only these resources, so the rest of the env's config (e.g. templates that reference templates
+    the env doesn't have yet) can't fail it - like `terraform import` of one resource didn't.
+
+    With import_changed_separately, resources whose config differs from the env (e.g. an ABAC rule changed on dev,
+    or one that uses a condition the env doesn't have yet) are imported one at a time with `terraform import`, which
+    only writes them to the state - the next `terraform apply` shows and makes the changes. The rest are imported
+    together as above.
     Returns None on success, or the error to show.
     """
     if not imports:
         return None
 
-    blocks = [f"import {{\n  to = {address}\n  id = {hcl_string(import_id)}\n}}\n" for address, import_id in imports]
-    with open(imports_file, "w") as f:
-        f.write(f"# Temporary file written by {owner} - safe to delete.\n\n" + "\n".join(blocks))
-
     try:
         print(f"Planning the import of {len(imports)} object(s)...")
-        result = subprocess.run(
-            ["terraform", "plan", "-input=false", "-no-color", "-refresh=false", f"-out={plan_file}"],
-            capture_output=True, text=True,
-        )
-        if result.returncode != 0:
-            return (result.stderr or result.stdout).strip()
+        error, changes = _plan_imports(imports, imports_file, plan_file, owner)
+        if error:
+            return error
 
-        result = subprocess.run(["terraform", "show", "-json", plan_file], capture_output=True, text=True)
-        if result.returncode != 0:
-            return (result.stderr or result.stdout).strip()
+        separately = []
+        if import_changed_separately:
+            changed = {address for address, (importing, actions) in changes.items() if importing and actions != ["no-op"]}
+            separately = [(address, import_id) for address, import_id in imports if address in changed]
+            imports = [(address, import_id) for address, import_id in imports if address not in changed]
+            if separately:
+                print(f"{len(separately)} object(s) differ from their config - they are imported one at a time and "
+                      f"updated by the next `terraform apply`:")
+                for address, _ in separately:
+                    print(f"   - {address}")
+            if separately and imports:
+                print(f"Planning the import of the other {len(imports)} object(s)...")
+                error, changes = _plan_imports(imports, imports_file, plan_file, owner)
+                if error:
+                    return error
+            elif separately:
+                changes = {}
 
-        other_changes = []
-        imported = 0
-        for change in json.loads(result.stdout).get("resource_changes", []):
-            actions = change["change"]["actions"]
-            if "importing" in change["change"] and actions == ["no-op"]:
-                imported += 1
-            elif actions != ["no-op"]:
-                other_changes.append(f"{change['address']} ({', '.join(actions)})")
+        other_changes = [f"{address} ({', '.join(actions)})" for address, (importing, actions) in changes.items()
+                         if actions != ["no-op"]]
+        imported = sum(1 for importing, actions in changes.values() if importing and actions == ["no-op"])
 
         if other_changes:
             return ("Nothing was imported - the plan has changes other than these imports. Apply or revert them first, "
@@ -345,12 +382,21 @@ def import_to_state(imports, imports_file, plan_file, owner):
         if imported != len(imports):
             return f"Nothing was imported - expected {len(imports)} import(s) in the plan but found {imported}."
 
-        print(f"Importing {imported} object(s)...")
-        result = subprocess.run(["terraform", "apply", "-input=false", "-no-color", plan_file], capture_output=True, text=True)
-        if result.returncode != 0:
-            return (result.stderr or result.stdout).strip()
-        return None
+        if imports:
+            print(f"Importing {imported} object(s)...")
+            result = subprocess.run(["terraform", "apply", "-input=false", "-no-color", plan_file], capture_output=True, text=True)
+            if result.returncode != 0:
+                return (result.stderr or result.stdout).strip()
     finally:
         for path in (imports_file, plan_file):
             if os.path.exists(path):
                 os.remove(path)
+
+    for address, import_id in separately:
+        print(f"Importing {address}...")
+        result = subprocess.run(["terraform", "import", "-input=false", "-no-color", address, import_id],
+                                capture_output=True, text=True)
+        if result.returncode != 0:
+            return (f"Failed to import {address} - the objects before it were imported, re-run the script to retry:\n"
+                    + (result.stderr or result.stdout).strip())
+    return None

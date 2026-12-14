@@ -86,40 +86,115 @@ def get_template_resource(entity_type, template_name):
     
     return None
 
-def convert_valid_templates_to_reference(value):
-    """Convert a list of template IDs to lookup function expressions."""
+def _hcl_name(text):
+    return re.sub(r"[^A-Za-z0-9_]", "_", text)
+
+def reference_variable_name(entity_type, resource_name):
+    """The input a module gets for a template of another entity type, e.g. generic_entity__distributor_id"""
+    return f"{_hcl_name(entity_type)}__{resource_name}_id"
+
+def _module_entity_type(resource):
+    """The entity type of a template's module in the state, e.g. device for module.templates.module.device"""
+    module = resource.get("module") or ""
+    prefix = "module.templates.module."
+    return module[len(prefix):] if module.startswith(prefix) else None
+
+def _template_references(attributes):
+    """The ids of the templates a template's attributes point to - its parent and every valid_templates_to_reference"""
+    ids = [attributes["parent_template_id"]] if attributes.get("parent_template_id") else []
+
+    def collect(data):
+        if isinstance(data, dict):
+            for key, value in data.items():
+                if key == "valid_templates_to_reference" and isinstance(value, list):
+                    ids.extend(v for v in value if isinstance(v, str))
+                else:
+                    collect(value)
+        elif isinstance(data, list):
+            for item in data:
+                collect(item)
+
+    collect(attributes)
+    return ids
+
+def read_cyclic_references():
+    """
+    The references between templates in the state that are part of a cycle, as (from_id, to_id) - e.g. two templates
+    that reference each other, or a template that references itself. Terraform can't order those, so they keep the
+    biot_templates_map lookup instead of a resource reference.
+    """
+    if not os.path.exists("terraform.tfstate"):
+        return set()
+    with open("terraform.tfstate", "r") as f:
+        state = json.load(f)
+
+    graph = {}
+    for resource in state.get("resources", []):
+        if resource.get("type") != RESOURCE_TYPE or resource.get("mode") != "managed":
+            continue
+        for instance in resource.get("instances", []):
+            attributes = instance.get("attributes", {})
+            if attributes.get("id"):
+                graph[attributes["id"]] = set(_template_references(attributes))
+
+    def reaches(start, target):
+        seen, stack = set(), [start]
+        while stack:
+            node = stack.pop()
+            if node == target:
+                return True
+            if node not in seen:
+                seen.add(node)
+                stack.extend(graph.get(node, ()))
+        return False
+
+    return {(source, target) for source, targets in graph.items() for target in targets if reaches(target, source)}
+
+def template_reference(template_id, from_template, cyclic_references):
+    """
+    The HCL for the id of a template another template points to. A managed template is referenced as a resource -
+    directly in the same module, through a module input from another one - so Terraform creates it first and a new
+    environment needs no ids up front. References in a cycle use the biot_templates_map lookup, and templates that
+    aren't managed keep their id.
+    """
+    template_resource = get_template_resource_by_id(template_id)
+    referenced_type = _module_entity_type(template_resource) if template_resource else None
+    if referenced_type is None:
+        return f'"{template_id}"'
+
+    resource_name = template_resource["name"]
+    if (from_template.get("id"), template_id) in cyclic_references:
+        template_name = extract_template_value_from_resource(template_resource, "name")
+        return f'lookup(var.{TEMPLATES_MAP_VAR_NAME}["{template_name}"], "id", null)'
+    if referenced_type == from_template.get("entity_type"):
+        return f"{RESOURCE_TYPE}.{resource_name}.id"
+    return f"var.{reference_variable_name(referenced_type, resource_name)}"
+
+def convert_valid_templates_to_reference(value, from_template, cyclic_references):
+    """Convert a list of template IDs to references to those templates."""
     if not isinstance(value, list) or not value:
         return value
-    
-    lookup_expressions = []
-    for template_id in value:
-        if isinstance(template_id, str):
-            template_resource = get_template_resource_by_id(template_id)
-            if template_resource:
-                template_name = extract_template_value_from_resource(template_resource, "name")
-                lookup_expressions.append(f'lookup(var.biot_templates_map["{template_name}"], "id", null)')
-            else:
-                # Fallback to original ID if template not found in state
-                lookup_expressions.append(f'"{template_id}"')
-        else:
-            lookup_expressions.append(str(template_id))
-    
-    return RawHCL("[ " + ", ".join(lookup_expressions) + " ]")
 
-def process_valid_templates_recursively(data):
+    references = [
+        template_reference(template_id, from_template, cyclic_references) if isinstance(template_id, str) else str(template_id)
+        for template_id in value
+    ]
+    return RawHCL("[ " + ", ".join(references) + " ]")
+
+def process_valid_templates_recursively(data, from_template, cyclic_references):
     """Recursively process data structure to convert valid_templates_to_reference values."""
     if isinstance(data, dict):
         processed = {}
         for key, value in data.items():
             if key == "valid_templates_to_reference":
-                processed[key] = convert_valid_templates_to_reference(value)
+                processed[key] = convert_valid_templates_to_reference(value, from_template, cyclic_references)
             elif isinstance(value, (dict, list)):
-                processed[key] = process_valid_templates_recursively(value)
+                processed[key] = process_valid_templates_recursively(value, from_template, cyclic_references)
             else:
                 processed[key] = value
         return processed
     elif isinstance(data, list):
-        return [process_valid_templates_recursively(item) for item in data]
+        return [process_valid_templates_recursively(item, from_template, cyclic_references) for item in data]
     else:
         return data
 
@@ -143,7 +218,9 @@ def generate_resource_block(resource, level=0):
     last_keys_to_render = ["custom_attributes", "builtin_attributes", "template_attributes"]
 
     # Process attributes recursively to convert valid_templates_to_reference at all nesting levels
-    attributes = process_valid_templates_recursively(attributes)
+    cyclic_references = read_cyclic_references()
+    from_template = {"id": attributes.get("id"), "entity_type": attributes.get("entity_type")}
+    attributes = process_valid_templates_recursively(attributes, from_template, cyclic_references)
     attributes = remove_builtin_read_only_validation(attributes)
 
     indent = INDENT * level
@@ -154,9 +231,7 @@ def generate_resource_block(resource, level=0):
             continue  # Skip top-level "id"
         
         if key == "parent_template_id" and value is not None:
-            parent_template_resource = get_template_resource_by_id(value)
-            parent_template_name = extract_template_value_from_resource(parent_template_resource, "name")
-            value = RawHCL(f'lookup(var.biot_templates_map["{parent_template_name}"], "id", null)')
+            value = RawHCL(template_reference(value, from_template, cyclic_references))
 
         lines.append(render_block(key, value, level + 1))
 
@@ -699,3 +774,76 @@ def refresh_templates(templates):
             continue
         write_tf_file(PROJECT_DIR, template_resource, entity_type, template_name)
     return missing
+
+# Written by write_template_references() in each entity-type module, and rewritten on every run
+REFERENCES_FILE = "references.tf"
+TEMPLATE_MODULE_FILES = ["main.tf", "providers.tf", "variables.tf", REFERENCES_FILE]
+
+def _find_module_block(content, entity_type):
+    """Returns (start, end) of the module block of an entity type in modules/templates/main.tf, or None"""
+    from terraform_utils import find_closing
+    match = re.search(rf'^module\s+"?{re.escape(entity_type)}"?\s*{{', content, re.MULTILINE)
+    if not match:
+        return None
+    end = find_closing(content, match.end() - 1, "{", "}")
+    return (match.start(), end + 1) if end is not None else None
+
+def write_template_references():
+    """
+    Wires the templates that reference a template of another entity type, from the references in the template files.
+    Each module's references.tf declares an input for every template it uses from another module and an output for
+    every template another module uses, and modules/templates/main.tf passes one to the other. Each template gets its
+    own input and output - a single map per module would make modules that reference each other a dependency cycle.
+    """
+    templates_dir = os.path.join(PROJECT_DIR, "modules", "templates")
+    if not os.path.isdir(templates_dir):
+        return
+    entity_types = sorted(d for d in os.listdir(templates_dir) if os.path.isdir(os.path.join(templates_dir, d)))
+    types_by_hcl_name = {_hcl_name(entity_type): entity_type for entity_type in entity_types}
+
+    # The variable name is reference_variable_name(): <entity type>__<resource name>_id
+    variable_pattern = re.compile(r"\bvar\.([A-Za-z0-9_]+?)__([A-Za-z0-9_-]+)_id\b")
+    inputs = {entity_type: set() for entity_type in entity_types}  # {module: {(entity type, resource name)}}
+    for entity_type in entity_types:
+        for path in glob.glob(os.path.join(templates_dir, entity_type, "*.tf")):
+            if os.path.basename(path) in TEMPLATE_MODULE_FILES:
+                continue
+            with open(path, "r") as f:
+                for hcl_type, resource_name in variable_pattern.findall(f.read()):
+                    if hcl_type in types_by_hcl_name:
+                        inputs[entity_type].add((types_by_hcl_name[hcl_type], resource_name))
+
+    outputs = {entity_type: set() for entity_type in entity_types}
+    for used in inputs.values():
+        for referenced_type, resource_name in used:
+            outputs[referenced_type].add(resource_name)
+
+    for entity_type in entity_types:
+        blocks = [f'variable "{reference_variable_name(t, name)}" {{\n  type = string\n}}\n' for t, name in sorted(inputs[entity_type])]
+        blocks += [f'output "{name}_id" {{\n  value = {RESOURCE_TYPE}.{name}.id\n}}\n' for name in sorted(outputs[entity_type])]
+        path = os.path.join(templates_dir, entity_type, REFERENCES_FILE)
+        if blocks:
+            with open(path, "w") as f:
+                f.write("# Written by scripts/templates - wires the templates referenced across entity types. "
+                        "Rewritten on every run, do not edit.\n\n" + "\n".join(blocks))
+        elif os.path.exists(path):
+            os.remove(path)
+
+    main_tf_path = os.path.join(templates_dir, "main.tf")
+    if not os.path.exists(main_tf_path):
+        return
+    with open(main_tf_path, "r") as f:
+        content = f.read()
+    for entity_type in entity_types:
+        span = _find_module_block(content, entity_type)
+        if span is None:
+            continue
+        lines = [
+            f"module {entity_type} {{",
+            f'    source = "./{entity_type}"',
+            f"    {TEMPLATES_MAP_VAR_NAME} = var.{TEMPLATES_MAP_VAR_NAME}",
+        ]
+        lines += [f"    {reference_variable_name(t, name)} = module.{t}.{name}_id" for t, name in sorted(inputs[entity_type])]
+        content = content[:span[0]] + "\n".join(lines) + "\n}" + content[span[1]:]
+    with open(main_tf_path, "w") as f:
+        f.write(content)
