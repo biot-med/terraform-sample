@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.3.2] - 2026-12-14
+
+### Breaking Change
+- Templates now reference other templates (parent and referenced templates) directly in Terraform instead of looking up `biot_templates_map`, except for templates that reference each other in a loop. To update a project generated with an earlier version, run `init_templates.py --refresh` on dev
+
+### Added
+- Updated BioT's provider source to 1.3.1
+
+### Fixed
+- [SOFT-10044] Fixed `create_env.py` failures when the new environment is missing templates or ABAC objects that dev has, or has ABAC objects that differ from dev
+
 ## [1.3.1] - 2026-11-26
 
 ### Changed

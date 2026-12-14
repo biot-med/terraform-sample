@@ -281,6 +281,12 @@ In practice, the environment’s `main.tf` defines this templates map and passes
 
 This structure helps maintain flexibility and avoids environment-specific hardcoding, enabling smoother multi-environment support.
 
+Templates that reference another template (a parent, or `valid_templates_to_reference`) reference it as a Terraform resource,
+so Terraform creates it first - also in a new environment that doesn't have it yet. A template of another entity type is
+passed in through the module's `references.tf`, which `init_templates.py` writes: an input for each template the module
+uses from another module, an output for each template another module uses. Only templates that reference each other in a
+cycle keep looking up their id in the templates map.
+
 *Note: This map is generated automatically within the project — more details below.*
 
 ---
@@ -316,6 +322,8 @@ Generates the `.tf` config for the templates in the current environment and impo
   - Creates the `modules/templates/<type>` folders with their `providers.tf` and `variables.tf`, and adds the modules to
     `main.tf`, if missing.
   - Runs `generate_biot_templates_tfvars.py` to update `biot_templates_map`.
+  - Rewrites `references.tf` in each `modules/templates/<type>` folder and the module inputs in `modules/templates/main.tf`,
+    which wire the templates referenced across entity types.
 - Templates already in the state are skipped, so the script can be re-run at any time. A `.tf` file that exists without
   its template in the state is never overwritten - the script reports it instead. `--refresh` overwrites the `.tf` files of
   templates already managed with their current state in BioT.

@@ -5,7 +5,7 @@ import sys
 
 from template_utils import (
     fetch_biot_templates, get_template_tf_path, import_templates, read_managed_templates, refresh_templates,
-    run_generate_tfvars,
+    run_generate_tfvars, write_template_references,
 )
 from common_utils import get_required_variables, login
 
@@ -122,6 +122,8 @@ def main():
     except Exception as e:
         print(f"Failed to refresh templates: {e}")
         failed_templates += [f"{entity_type}:{name}" for entity_type, name, _ in to_refresh]
+    # Run even after a failure, so the module inputs match the template files that were written
+    write_template_references()
 
     print(f"\nGenerated {len(generated)} template(s), refreshed {len(refreshed)}.")
     if skipped:

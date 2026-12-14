@@ -1,7 +1,7 @@
 import os
 import subprocess
 import re
-from template_utils import fetch_biot_templates
+from template_utils import TEMPLATE_MODULE_FILES, fetch_biot_templates
 from common_utils import get_required_variables, login
 
 def extract_biot_template_resource(file_path):
@@ -81,7 +81,7 @@ def main():
     print(f"Scanning submodules in: {modules_path}\n")
 
     # Loop over each submodule (folder == template type)
-    skip_files = ['providers.tf', 'variables.tf', 'main.tf']
+    skip_files = TEMPLATE_MODULE_FILES
     for template_type in os.listdir(modules_path):
         type_path = os.path.join(modules_path, template_type)
         if not os.path.isdir(type_path):

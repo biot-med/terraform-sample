@@ -154,11 +154,12 @@ def module_address(abac_type, resource_name):
     return f"module.{MODULE_NAME}.{RESOURCE_TYPES[abac_type]}.{resource_name}"
 
 
-def import_to_state(objects):
+def import_to_state(objects, import_changed_separately=False):
     """
     Imports objects into the env's state in a single Terraform run, applying the plan only if it contains nothing but
-    these imports. objects is a list of (abac_type, resource_name, object_id).
+    these imports. objects is a list of (abac_type, resource_name, object_id). With import_changed_separately, objects
+    whose config differs from the env are imported one at a time instead, and updated by the next `terraform apply`.
     Returns None on success, or the error to show.
     """
     imports = [(module_address(abac_type, resource_name), object_id) for abac_type, resource_name, object_id in objects]
-    return terraform_utils.import_to_state(imports, IMPORTS_FILE, PLAN_FILE, OWNER)
+    return terraform_utils.import_to_state(imports, IMPORTS_FILE, PLAN_FILE, OWNER, import_changed_separately)
