@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.3.3] - 2026-12-21
+
+### Changed
+- [SOFT-10063] Updated BioT's provider source to 1.3.3, which fixes high-severity vulnerabilities in the provider's dependencies. It also includes provider 1.3.2's fix for creating or updating a template whose text attribute has a digits-only default value (e.g. `"999999"`), which failed with a type mismatch
+
 ## [1.3.2] - 2026-12-14
 
 ### Breaking Change
